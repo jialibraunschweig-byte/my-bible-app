@@ -7,6 +7,8 @@ import subprocess
 import spacy
 import requests
 
+from concurrent.futures import ThreadPoolExecutor
+
 
 # ==================================================
 # 1. 页面配置
@@ -22,13 +24,12 @@ st.set_page_config(
 # 2. DeepL API 配置
 # ==================================================
 
-# 在这里填写你原来的 DeepL API Key
+# 在这里填写你原来的完整 API Key
 # 不需要重新申请密钥
 
 DEEPL_API_KEY = "b5b43291-f654-4a84-a0b1-c1d862852987:fx"
 
-# 如果已经配置了 Streamlit Secrets，
-# 则优先使用 Secrets 中的密钥
+# 如果配置了 Streamlit Secrets，则优先使用
 
 try:
     DEEPL_API_KEY = st.secrets.get(
@@ -75,7 +76,7 @@ def get_nlp(lang_code):
 
 # ==================================================
 # 4. 安全表格显示
-# 使用 Markdown，避免 PyArrow ImportError
+# 使用 Markdown，避免 PyArrow 错误
 # ==================================================
 
 def safe_table(data):
@@ -204,84 +205,167 @@ def valid_translation(value):
 
 
 # ==================================================
-# 7. DeepL 翻译函数
+# 7. DeepL 高速批量翻译
 # ==================================================
 
-def deepl_raw_translate(
-    text,
+def deepl_batch_translate(
+    texts,
     source_lang,
     target_lang
 ):
 
-    if not text.strip():
-        return ""
+    if not texts:
+        return []
 
     if (
         not DEEPL_API_KEY
         or "在这里粘贴" in DEEPL_API_KEY
     ):
-        return "暂无译文（请配置DeepL API密钥）"
+
+        return [
+            "暂无译文（请配置API密钥）"
+        ] * len(texts)
 
     headers = {
         "Authorization":
             f"DeepL-Auth-Key {DEEPL_API_KEY}"
     }
 
-    data = {
-        "text": [text],
-        "source_lang": source_lang.upper(),
-        "target_lang": target_lang.upper()
-    }
+    results = []
 
-    try:
+    # 每批最多50个文本
+    # 同时控制请求体大小
 
-        response = requests.post(
-            DEEPL_API_URL,
-            headers=headers,
-            json=data,
-            timeout=15
+    batches = []
+    current_batch = []
+
+    for text in texts:
+
+        candidate = current_batch + [text]
+
+        payload = {
+            "text": candidate,
+            "source_lang": source_lang.upper(),
+            "target_lang": target_lang.upper()
+        }
+
+        payload_size = len(
+            json.dumps(payload).encode("utf-8")
         )
 
-        if response.status_code == 200:
+        if current_batch and (
+            len(candidate) > 50
+            or payload_size > 120000
+        ):
 
-            result = response.json()
-
-            translated_text = (
-                result["translations"][0]["text"]
-            )
-
-            return translated_text
-
-        elif response.status_code == 403:
-
-            return "暂无译文（API密钥无效或无权限）"
-
-        elif response.status_code == 429:
-
-            return "暂无译文（API限流，请稍后重试）"
-
-        elif response.status_code == 456:
-
-            return "暂无译文（DeepL翻译额度已用完）"
+            batches.append(current_batch)
+            current_batch = [text]
 
         else:
 
-            return (
-                f"暂无译文（错误码："
-                f"{response.status_code}）"
-            )
+            current_batch = candidate
 
-    except requests.exceptions.Timeout:
+    if current_batch:
+        batches.append(current_batch)
 
-        return "暂无译文（网络请求超时）"
+    # 使用 Session 复用网络连接
 
-    except requests.exceptions.RequestException:
+    with requests.Session() as session:
 
-        return "暂无译文（网络连接失败）"
+        for batch in batches:
 
-    except (KeyError, IndexError, ValueError):
+            data = {
+                "text": batch,
+                "source_lang": source_lang.upper(),
+                "target_lang": target_lang.upper()
+            }
 
-        return "暂无译文（返回数据异常）"
+            try:
+
+                response = session.post(
+                    DEEPL_API_URL,
+                    headers=headers,
+                    json=data,
+                    timeout=20
+                )
+
+                if response.status_code == 200:
+
+                    translations = (
+                        response.json()["translations"]
+                    )
+
+                    if len(translations) != len(batch):
+
+                        raise ValueError(
+                            "翻译数量不匹配"
+                        )
+
+                    batch_results = [
+                        item["text"]
+                        for item in translations
+                    ]
+
+                    results.extend(batch_results)
+
+                elif response.status_code == 403:
+
+                    results.extend(
+                        [
+                            "暂无译文（API密钥无效或无权限）"
+                        ] * len(batch)
+                    )
+
+                elif response.status_code == 429:
+
+                    results.extend(
+                        [
+                            "暂无译文（API限流）"
+                        ] * len(batch)
+                    )
+
+                elif response.status_code == 456:
+
+                    results.extend(
+                        [
+                            "暂无译文（翻译额度已用完）"
+                        ] * len(batch)
+                    )
+
+                else:
+
+                    results.extend(
+                        [
+                            f"暂无译文（错误码："
+                            f"{response.status_code}）"
+                        ] * len(batch)
+                    )
+
+            except requests.exceptions.Timeout:
+
+                results.extend(
+                    [
+                        "暂无译文（网络请求超时）"
+                    ] * len(batch)
+                )
+
+            except requests.exceptions.RequestException:
+
+                results.extend(
+                    [
+                        "暂无译文（网络连接失败）"
+                    ] * len(batch)
+                )
+
+            except (KeyError, ValueError, TypeError):
+
+                results.extend(
+                    [
+                        "暂无译文（返回数据异常）"
+                    ] * len(batch)
+                )
+
+    return results
 
 
 # ==================================================
@@ -519,40 +603,31 @@ HARDCODED_TRANSLATION_MAP = {
 
 
 # ==================================================
-# 14. 缓存翻译读取
+# 14. 本地缓存读取和清理
 # ==================================================
 
-def get_cached_translation(
-    cache_key,
-    text,
-    source_lang,
-    target_lang
-):
+def read_cache(cache_key, is_chinese=False):
 
-    old_value = app.my_dict.get(cache_key)
+    value = app.my_dict.get(cache_key)
 
-    if valid_translation(old_value):
+    if not valid_translation(value):
 
-        return old_value
+        app.my_dict.pop(cache_key, None)
 
-    # 删除无效历史缓存
-    app.my_dict.pop(cache_key, None)
+        return None
 
-    translated = deepl_raw_translate(
-        text,
-        source_lang,
-        target_lang
-    )
+    if is_chinese:
 
-    translated = translated.strip(
-        ' ."“”\'«»'
-    )
+        if (
+            "translate" in value.lower()
+            or "、手、" in value
+        ):
 
-    if valid_translation(translated):
+            app.my_dict.pop(cache_key, None)
 
-        app.my_dict[cache_key] = translated
+            return None
 
-    return translated
+    return value
 
 
 # ==================================================
@@ -562,9 +637,9 @@ def get_cached_translation(
 st.title("📖 德语经文精准解析器")
 
 st.info(
-    "💡 支持德语和英语经文解析、"
-    "DeepL全句翻译、词汇原形识别、"
-    "固定搭配解析及本地词典缓存。"
+    "支持德语和英语经文解析、"
+    "DeepL高速批量翻译、"
+    "词汇原形识别和固定搭配解析。"
 )
 
 lang_option = st.radio(
@@ -617,7 +692,7 @@ with col2:
 
 
 # ==================================================
-# 16. 经文分析
+# 16. 经文解析
 # ==================================================
 
 if parse_btn:
@@ -633,9 +708,7 @@ if parse_btn:
             None
         )
 
-        with st.spinner(
-            "正在进行经文解析和翻译，请稍候..."
-        ):
+        with st.spinner("正在解析和翻译经文..."):
 
             # --------------------------------------
             # 16.1 清除经文编号
@@ -653,6 +726,14 @@ if parse_btn:
                 clean_sentence
             )
 
+            clean_sentence = clean_sentence.strip()
+
+            if not clean_sentence:
+
+                st.warning("没有可解析的经文内容。")
+
+                st.stop()
+
             # --------------------------------------
             # 16.2 加载语言模型
             # --------------------------------------
@@ -664,7 +745,8 @@ if parse_btn:
             except Exception:
 
                 st.error(
-                    "语言模型加载失败，请检查spaCy模型安装。"
+                    "语言模型加载失败，"
+                    "请检查spaCy模型安装。"
                 )
 
                 st.stop()
@@ -676,6 +758,7 @@ if parse_btn:
             token_tasks = []
 
             # 德语可分离动词前缀
+
             particles_map = {
                 token.head.i: token.text.lower()
                 for token in doc
@@ -683,7 +766,7 @@ if parse_btn:
             }
 
             # --------------------------------------
-            # 16.3 提取词汇
+            # 16.3 语法分析和词汇提取
             # --------------------------------------
 
             for token in doc:
@@ -732,7 +815,8 @@ if parse_btn:
                     original_text_clean.lower()
                 )
 
-                # 特殊德语动词处理
+                # 特殊德语动词修正
+
                 if (
                     source_code == "de"
                     and lower_raw
@@ -752,7 +836,8 @@ if parse_btn:
                     lemma = (
                         token.lemma_
                         if token.pos_ in [
-                            "NOUN", "PROPN"
+                            "NOUN",
+                            "PROPN"
                         ]
                         else token.lemma_.lower()
                     )
@@ -769,7 +854,6 @@ if parse_btn:
                     continue
 
                 # 德语可分离动词处理
-                # 在排除基础动词之前合并前缀
 
                 if (
                     source_code == "de"
@@ -805,9 +889,11 @@ if parse_btn:
                         )
 
                 # 排除基础动词
+
                 if source_code == "de":
 
                     if lemma.lower() in GERMAN_BASIC_VERBS:
+
                         continue
 
                 elif source_code == "en":
@@ -822,6 +908,7 @@ if parse_btn:
                         continue
 
                 # 排除代词和限定词
+
                 if (
                     source_code == "de"
                     and current_pos == "ADJ"
@@ -834,6 +921,7 @@ if parse_btn:
                     continue
 
                 # 避免重复词汇
+
                 cache_key = (
                     f"{lemma}_{current_pos}"
                 )
@@ -853,7 +941,7 @@ if parse_btn:
                     processed_keys.add(cache_key)
 
             # --------------------------------------
-            # 16.4 提取德语固定搭配候选
+            # 16.4 提取德语固定搭配
             # --------------------------------------
 
             phrase_tasks = []
@@ -865,6 +953,7 @@ if parse_btn:
                 for token in doc:
 
                     if token.pos_ != "VERB":
+
                         continue
 
                     v_lemma = (
@@ -885,6 +974,7 @@ if parse_btn:
                             v_lemma = prefix + v_lemma
 
                     if v_lemma in GERMAN_BASIC_VERBS:
+
                         continue
 
                     for child in token.children:
@@ -915,20 +1005,24 @@ if parse_btn:
                                 processed_phrases.add(idiom)
 
             # --------------------------------------
-            # 16.5 全句中文翻译
+            # 16.5 收集需要翻译的内容
             # --------------------------------------
 
-            full_zh = deepl_raw_translate(
-                clean_sentence,
-                source_lang=source_code,
-                target_lang="ZH"
+            zh_requests = {}
+
+            aux_requests = {}
+
+            translation_results = {}
+
+            # 全句翻译加入中文批量请求
+
+            full_sentence_key = "__FULL_SENTENCE__"
+
+            zh_requests[full_sentence_key] = (
+                clean_sentence
             )
 
-            # --------------------------------------
-            # 16.6 固定搭配翻译
-            # --------------------------------------
-
-            phrase_data = []
+            # 固定搭配：优先读取缓存
 
             for idiom in phrase_tasks:
 
@@ -937,37 +1031,24 @@ if parse_btn:
                     f"{idiom}_PHRASE_zh"
                 )
 
-                p_zh = get_cached_translation(
+                cached_value = read_cache(
                     ck_p,
-                    idiom,
-                    source_code,
-                    "ZH"
+                    is_chinese=True
                 )
 
-                phrase_data.append({
+                if cached_value is not None:
 
-                    "固定搭配": idiom,
+                    translation_results[ck_p] = (
+                        cached_value
+                    )
 
-                    "中文意思": p_zh
-                })
+                else:
 
-            # --------------------------------------
-            # 16.7 单词分类翻译
-            # --------------------------------------
+                    zh_requests[ck_p] = idiom
 
-            verb_data = []
+            # 单词：优先读取硬编码词典和缓存
 
-            noun_data = []
-
-            adj_adv_data = []
-
-            total_words = len(token_tasks)
-
-            progress_bar = st.progress(0)
-
-            progress_text = st.empty()
-
-            for index, task in enumerate(token_tasks):
+            for task in token_tasks:
 
                 lemma = task["lemma"]
 
@@ -985,31 +1066,11 @@ if parse_btn:
                     f"{task['pos']}_aux"
                 )
 
-                progress_text.text(
-                    f"正在解析：{lemma}"
-                    f"（{index + 1}/{total_words}）"
-                )
+                task["ck_zh"] = ck_zh
 
-                # 清理历史错误中文缓存
-                old_zh = app.my_dict.get(ck_zh)
+                task["ck_aux"] = ck_aux
 
-                if (
-                    not valid_translation(old_zh)
-                    or "、手、" in str(old_zh)
-                    or "translate" in str(old_zh).lower()
-                ):
-
-                    app.my_dict.pop(ck_zh, None)
-
-                # 清理历史错误辅助语言缓存
-                old_aux = app.my_dict.get(ck_aux)
-
-                if not valid_translation(old_aux):
-
-                    app.my_dict.pop(ck_aux, None)
-
-                # 第一优先级：
-                # 本地硬编码精准词典
+                # 第一优先级：硬编码词典
 
                 if (
                     source_code == "de"
@@ -1023,44 +1084,249 @@ if parse_btn:
                         ]
                     )
 
-                # 第二优先级：
-                # 本地缓存和DeepL翻译
+                    translation_results[ck_zh] = (
+                        zh_trans
+                    )
+
+                    translation_results[ck_aux] = (
+                        aux_trans
+                    )
+
+                    continue
+
+                # 第二优先级：本地缓存
+
+                cached_zh = read_cache(
+                    ck_zh,
+                    is_chinese=True
+                )
+
+                cached_aux = read_cache(
+                    ck_aux
+                )
+
+                if (
+                    cached_zh is not None
+                    and cached_zh.lower()
+                    == lemma_lower
+                ):
+
+                    app.my_dict.pop(ck_zh, None)
+
+                    cached_zh = None
+
+                if cached_zh is not None:
+
+                    translation_results[ck_zh] = (
+                        cached_zh
+                    )
 
                 else:
 
-                    zh_trans = get_cached_translation(
-                        ck_zh,
-                        lemma,
-                        source_code,
-                        "ZH"
+                    zh_requests[ck_zh] = lemma
+
+                if cached_aux is not None:
+
+                    translation_results[ck_aux] = (
+                        cached_aux
                     )
 
-                    aux_trans = get_cached_translation(
-                        ck_aux,
-                        lemma,
-                        source_code,
-                        target_aux_code
+                else:
+
+                    aux_requests[ck_aux] = lemma
+
+            # --------------------------------------
+            # 16.6 高速并行批量翻译
+            # --------------------------------------
+
+            # 相同文本只翻译一次
+
+            zh_texts = list(
+                dict.fromkeys(
+                    zh_requests.values()
+                )
+            )
+
+            aux_texts = list(
+                dict.fromkeys(
+                    aux_requests.values()
+                )
+            )
+
+            # 中文与辅助语言同时翻译
+
+            with ThreadPoolExecutor(
+                max_workers=2
+            ) as executor:
+
+                future_zh = executor.submit(
+
+                    deepl_batch_translate,
+
+                    zh_texts,
+
+                    source_code,
+
+                    "ZH"
+                )
+
+                future_aux = executor.submit(
+
+                    deepl_batch_translate,
+
+                    aux_texts,
+
+                    source_code,
+
+                    target_aux_code
+                )
+
+                zh_results = future_zh.result()
+
+                aux_results = future_aux.result()
+
+            # 建立原文与译文对应关系
+
+            zh_lookup = dict(
+                zip(
+                    zh_texts,
+                    zh_results
+                )
+            )
+
+            aux_lookup = dict(
+                zip(
+                    aux_texts,
+                    aux_results
+                )
+            )
+
+            # --------------------------------------
+            # 16.7 保存中文翻译结果
+            # --------------------------------------
+
+            for key, text in zh_requests.items():
+
+                translated = zh_lookup.get(
+                    text,
+                    "暂无译文"
+                )
+
+                if key != full_sentence_key:
+
+                    translated = translated.strip(
+                        ' ."“”\'«»'
                     )
 
-                    # 中文译文异常检查
                     if (
-                        zh_trans.lower()
-                        == lemma.lower()
+                        translated.lower()
+                        == text.lower()
                         or "translate"
-                        in zh_trans.lower()
+                        in translated.lower()
                     ):
 
-                        zh_trans = "暂无译文"
+                        translated = "暂无译文"
 
-                        app.my_dict.pop(
-                            ck_zh,
-                            None
+                translation_results[key] = (
+                    translated
+                )
+
+                # 全句不写入单词词典
+
+                if (
+                    key != full_sentence_key
+                    and valid_translation(translated)
+                ):
+
+                    app.my_dict[key] = translated
+
+            # --------------------------------------
+            # 16.8 保存辅助语言翻译结果
+            # --------------------------------------
+
+            for key, text in aux_requests.items():
+
+                translated = aux_lookup.get(
+                    text,
+                    "暂无译文"
+                )
+
+                translated = translated.strip(
+                    ' ."“”\'«»'
+                )
+
+                translation_results[key] = (
+                    translated
+                )
+
+                if valid_translation(translated):
+
+                    app.my_dict[key] = translated
+
+            # --------------------------------------
+            # 16.9 获取全句中文翻译
+            # --------------------------------------
+
+            full_zh = translation_results.get(
+
+                full_sentence_key,
+
+                "暂无译文"
+            )
+
+            # --------------------------------------
+            # 16.10 固定搭配数据组装
+            # --------------------------------------
+
+            phrase_data = []
+
+            for idiom in phrase_tasks:
+
+                ck_p = (
+                    f"{source_code}_"
+                    f"{idiom}_PHRASE_zh"
+                )
+
+                phrase_data.append({
+
+                    "固定搭配": idiom,
+
+                    "中文意思":
+                        translation_results.get(
+                            ck_p,
+                            "暂无译文"
                         )
+                })
 
-                # 组装数据
+            # --------------------------------------
+            # 16.11 词汇分类数据组装
+            # --------------------------------------
+
+            verb_data = []
+
+            noun_data = []
+
+            adj_adv_data = []
+
+            for task in token_tasks:
+
+                zh_trans = translation_results.get(
+
+                    task["ck_zh"],
+
+                    "暂无译文"
+                )
+
+                aux_trans = translation_results.get(
+
+                    task["ck_aux"],
+
+                    "暂无译文"
+                )
+
                 row_base = {
 
-                    "词原形": lemma,
+                    "词原形": task["lemma"],
 
                     "中文意思": zh_trans,
 
@@ -1068,6 +1334,7 @@ if parse_btn:
                 }
 
                 # 动词
+
                 if task["pos"] in [
                     "VERB",
                     "AUX"
@@ -1082,6 +1349,7 @@ if parse_btn:
                     })
 
                 # 名词
+
                 elif task["pos"] in [
                     "NOUN",
                     "PROPN"
@@ -1096,6 +1364,7 @@ if parse_btn:
                     })
 
                 # 形容词、副词
+
                 else:
 
                     adj_adv_data.append({
@@ -1106,18 +1375,8 @@ if parse_btn:
                         **row_base
                     })
 
-                if total_words:
-
-                    progress_bar.progress(
-                        (index + 1) / total_words
-                    )
-
-            progress_bar.empty()
-
-            progress_text.empty()
-
             # --------------------------------------
-            # 16.8 保存本地词典
+            # 16.12 保存本地词典
             # --------------------------------------
 
             try:
@@ -1127,11 +1386,12 @@ if parse_btn:
             except OSError:
 
                 st.warning(
-                    "本次翻译已完成，但本地词典保存失败。"
+                    "翻译已完成，"
+                    "但本地词典保存失败。"
                 )
 
             # --------------------------------------
-            # 16.9 保存页面解析结果
+            # 16.13 保存页面解析结果
             # --------------------------------------
 
             st.session_state["analysis_result"] = {
@@ -1153,9 +1413,9 @@ if parse_btn:
 
 
 # ==================================================
-# 17. 显示解析结果
-# 全部采用 Markdown 表格
-# 不再调用 st.table 或 st.dataframe
+# 17. 显示翻译结果
+# 不显示词汇数量统计
+# 不使用 PyArrow 表格
 # ==================================================
 
 result = st.session_state.get(
@@ -1168,7 +1428,7 @@ if (
     and result["source_code"] == source_code
 ):
 
-    # ---------- 全句翻译 ----------
+    # ---------- 全句中文翻译 ----------
 
     st.subheader("📖 全句中文翻译")
 
@@ -1184,49 +1444,19 @@ if (
             result["full_zh"]
         )
 
-    # ---------- 固定搭配 ----------
+    # ---------- 固定搭配解析 ----------
 
     if result["phrase_data"]:
 
         st.subheader("🚀 固定搭配解析")
 
-        st.caption(
-            "根据语法结构自动提取的搭配候选，"
-            "具体含义需结合经文上下文判断。"
-        )
-
         safe_table(
             result["phrase_data"]
         )
 
-    # ---------- 词汇统计 ----------
+    # ---------- 词汇分类解析 ----------
 
     st.subheader("📚 经文词汇解析")
-
-    stat1, stat2, stat3 = st.columns(3)
-
-    with stat1:
-
-        st.metric(
-            "动词",
-            len(result["verb_data"])
-        )
-
-    with stat2:
-
-        st.metric(
-            "名词",
-            len(result["noun_data"])
-        )
-
-    with stat3:
-
-        st.metric(
-            "形容词 / 副词",
-            len(result["adj_adv_data"])
-        )
-
-    # ---------- 分类标签页 ----------
 
     t1, t2, t3 = st.tabs([
 
@@ -1234,7 +1464,7 @@ if (
 
         "名词解析",
 
-        "形容词 / 副词"
+        "形容词/副词"
     ])
 
     with t1:
@@ -1254,10 +1484,3 @@ if (
         safe_table(
             result["adj_adv_data"]
         )
-
-    st.caption(
-        f"本地词典缓存条目数："
-        f"{len(app.my_dict)}"
-    )
-
-    st.success("经文解析完成！")
